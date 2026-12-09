@@ -47,7 +47,6 @@ class Config:
     SHOOT_ENEMY_IN_SIGHT = False
     SHOOT_MAX_DIST = 3
 
-    #survival improvements
     HIT_SIDESTEP_FIRST = True    
     HIT_REPEAT_WINDOW = 10    
     FLEE_LINE_OF_SIGHT = True  
@@ -69,6 +68,8 @@ class Config:
     CAUTIOUS_ENERGY = 30        
     SHOOT_WHEN_CORNERED = True
     CORNERED_STEPS = 3
+    VERIFIED_ESCAPE = True
+    ESCAPE_BUMP_COOLDOWN = 12
 
     STEPS_MODE = "manhattan2"
 
@@ -152,13 +153,15 @@ class GameAI:
         self.grid = [[UNKNOWN] * H for _ in range(W)]
         self.treasures = {}
         self.sensors = set()
-        self.enemy_ahead = None # distance from enemy
+        self.enemy_ahead = None 
         self.pending_hit = False
         self.pending_blocked = False
         self.obs_fresh = False
         self.stale_ticks = 0
         self.last_action = None
         self.last_target_cell = None
+        self.last_move_from = None 
+        self.last_bump_tick = -999
         self.mode = "EXPLORE"
         self.flee_target = None
         self.flee_ticks = 0
@@ -171,7 +174,7 @@ class GameAI:
         self.last_threat = None
         self.threat_in_line = False
         self.cornered = False
-        self.threat_candidates = None  #cells the enemy could be in
+        self.threat_candidates = None  
         self.sightings = []
         self.start_time = None
         self.pick_tries = 0
@@ -301,8 +304,10 @@ class GameAI:
     #inference
     def update_model(self):
         p = self.pos
-        if self.pending_blocked and self.last_target_cell is not None:
+        #only if we did not move, otherwise the move worked and "blocked" belongs to something else
+        if self.pending_blocked and self.last_target_cell is not None and p == self.last_move_from:
             self.set_cell(self.last_target_cell, WALL)
+            self.last_bump_tick = self.tick
             self.log(f"  blocked -> wall at {self.last_target_cell}")
         
         self.pending_blocked = False
@@ -404,18 +409,41 @@ class GameAI:
         return w
 
     #planning
-    def bfs(self, start, max_depth=None):
+    def unverified_ok(self):
+  
+        #Under fire one such gamble is fine, but not right after we just bumped.
+        if not self.configuration.VERIFIED_ESCAPE:
+            return True
+
+        return (self.tick - self.last_bump_tick) > self.configuration.ESCAPE_BUMP_COOLDOWN
+
+    def escape_ok(self, c):
+        st = self.cell(c)
+
+        return st == VISITED or (st == SAFE and self.unverified_ok())
+
+    def bfs(self, start, max_depth=None, careful=False):
+
         dist = {start: 0}
         parent = {start: None}
         q = deque([start])
+        gamble = careful and self.unverified_ok()
 
         while q:
             c = q.popleft()
             if max_depth is not None and dist[c] >= max_depth:
                 continue
 
+            if careful and self.cell(c) != VISITED:
+                continue
+
             for n in self.neighbours(c):
-                if n not in dist and self.passable(n):
+                if n in dist:
+                    continue
+
+                st = self.cell(n)
+
+                if st == VISITED or (st == SAFE and ((not careful) or gamble)):
                     dist[n] = dist[c] + 1
                     parent[n] = c
                     q.append(n)
@@ -447,6 +475,7 @@ class GameAI:
 
     def move(self, action, target):
         self.last_target_cell = target
+        self.last_move_from = self.pos
 
         return action
 
@@ -525,7 +554,12 @@ class GameAI:
         exposed_to = lambda c: any(self.in_fire_line(c, t) for t in threats)
         early = configuration.FLEE_EARLY and self.known_count() < configuration.EARLY_KNOWN_CELLS
 
-        dist, parent = self.bfs(self.pos, configuration.FLEE_MAX_PATH_EARLY if early else configuration.FLEE_MAX_PATH)
+        depth = configuration.FLEE_MAX_PATH_EARLY if early else configuration.FLEE_MAX_PATH
+        dist, parent = self.bfs(self.pos, depth, careful=configuration.VERIFIED_ESCAPE)
+
+        if len(dist) == 1:
+            dist, parent = self.bfs(self.pos, depth)
+
         behind = self.ahead(opposite(self.dir))
 
         best, best_score = None, -1e9
@@ -585,10 +619,19 @@ class GameAI:
         
         if configuration.HIT_SIDESTEP_FIRST and self.enemy_ahead is None and not (repeat and self.last_hit_reaction == "move"):
 
-            for act, d in (("andar", self.dir), ("andar_re", opposite(self.dir))):
-                cell = self.ahead(d)
+            moves = [(act, self.ahead(d)) for act, d in (("andar", self.dir), ("andar_re", opposite(self.dir)))]
+            def not_visited(m):
+                destination_position = m[1]
+                cell_state = self.cell(destination_position)
+    
+                if cell_state != VISITED:
+                    return True   
+                else:
+                    return False  
 
-                if self.passable(cell):
+            moves.sort(key=not_visited)
+            for act, cell in moves:
+                if self.escape_ok(cell):
                     self.last_hit_reaction = "move"
                     self.burst_action = act
                     self.hit_burst = self.rng.randint(configuration.HIT_BURST_MIN, configuration.HIT_BURST_MAX) - 1
@@ -621,6 +664,22 @@ class GameAI:
 
         p_left = 0.5 + 0.5 * far * align_left
         go_left = self.rng.random() < p_left
+
+        def rank(d): 
+            st = self.cell(self.ahead(d))
+
+            if st == VISITED:
+                return 2
+            if st == SAFE and self.unverified_ok():
+                return 1
+            if st == WALL:
+                return -1
+            return 0
+
+        rl, rr = rank(turn_left(self.dir)), rank(turn_right(self.dir))
+
+        if self.configuration.VERIFIED_ESCAPE and rl != rr:
+            go_left = rl > rr 
 
         self.hit_burst = self.rng.randint(self.configuration.HIT_BURST_MIN, self.configuration.HIT_BURST_MAX)
         self.flee_target = None
@@ -775,7 +834,7 @@ class GameAI:
 
             d = self.dir if self.burst_action == "andar" else opposite(self.dir)
 
-            if self.passable(self.ahead(d)):
+            if self.escape_ok(self.ahead(d)):
                 return self.move(self.burst_action, self.ahead(d)), f"post-hit sprint ({self.hit_burst} left)"
             
             self.hit_burst = 0
@@ -806,11 +865,15 @@ class GameAI:
             )
 
             if self.flee_target and self.flee_target != self.pos:
-                dist, parent = self.bfs(self.pos)
+                dist, parent = self.bfs(self.pos, careful=configuration.VERIFIED_ESCAPE)
+
+                if self.flee_target not in dist:
+                    dist, parent = self.bfs(self.pos) #target only reachable through unverified cells
+
                 if self.flee_target in dist:
                     return self.go_to(self.flee_target, dist, parent), f"fleeing to {self.flee_target}"
-                
-            if enemy_seen and self.passable(self.ahead(opposite(self.dir))):
+
+            if enemy_seen and self.escape_ok(self.ahead(opposite(self.dir))):
                 return self.move("andar_re", self.ahead(opposite(self.dir))), "backing off"
             
             if self.flee_ticks > 0 and enemy_seen:
@@ -842,7 +905,11 @@ class GameAI:
         return "", "waiting for respawn"
 
     def step_random_safe(self):
-        opts = [n for n in self.neighbours(self.pos) if self.passable(n)]
+        opts = [n for n in self.neighbours(self.pos) if self.escape_ok(n)]
+
+        if not opts:
+            opts = [n for n in self.neighbours(self.pos) if self.passable(n)]
+
         if not opts:
             return "virar_direita"
         return self.step_towards(self.rng.choice(opts))
